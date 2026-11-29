@@ -4,8 +4,8 @@ namespace {
   constexpr uint32_t DOUBLE_TAP_MS = 500;
   constexpr uint32_t LONG_PRESS_MS = 600;
   constexpr uint32_t DEBOUNCE_MS = 10;
-  constexpr uint32_t BRIGHTNESS_STEP_MS = 8; // 100 passi: minimo 800 ms
-  constexpr uint32_t TEMPERATURE_STEP_MS = 8; // 100 passi: minimo 2000 ms
+  constexpr uint32_t BRIGHTNESS_STEP_MS = 20; // Un passo di luminosita ogni 20 ms.
+  constexpr uint32_t TEMPERATURE_STEP_MS = 20; // Un passo di temperatura ogni 20 ms.
   constexpr uint32_t MIN_BRIGHTNESS = 10;
   constexpr uint32_t MAX_BRIGHTNESS = 75;
   constexpr uint32_t MIN_TEMPERATURE = 2700;

@@ -10,7 +10,7 @@ namespace {
     };
 
     const WifiNetwork NETWORKS[] = {
-        //{"Angelo wifi", "password"},
+        {"Angelo wifi", "password"},
         //{"SKYWIFI_YICIH", "xFYIS25RBB7j"},
         {"Vodafone-C01260028", "phRkxPh6RFdep3Yd"}
     };

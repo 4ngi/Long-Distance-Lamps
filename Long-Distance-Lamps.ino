@@ -1,244 +1,141 @@
-#include <EspWizLight.h>
-
-
 #include <Arduino.h>
 #include <string.h>
-
 #include "src/TouchModule.h"
 #include "src/WifiModule.h"
 #include "src/MqttModule.h"
 #include "src/LampModule.h"
 
-// Uscite digitali dei tre moduli touch (non elettrodi touchRead).
-constexpr uint8_t TOUCH_POWER_PIN = 32;
-constexpr uint8_t TOUCH_BRIGHTNESS_PIN = 27;
-constexpr uint8_t TOUCH_TEMPERATURE_PIN = 18;
-
-TouchModule touchPower;
-TouchModule touchBrightness;
-TouchModule touchTemperature;
+constexpr uint8_t LOCAL_LED_PIN = 2;
 constexpr uint8_t REMOTE_LED_PIN = 19;
-
 constexpr uint32_t HEARTBEAT_MS = 10000;
 constexpr uint32_t REMOTE_TIMEOUT_MS = 30000;
 constexpr uint32_t CLAIM_INTERVAL_MS = 5000;
 constexpr uint32_t DISCOVERY_WAIT_MS = 6000;
-
-bool prevState = false;
-bool currState = false;
-bool hasChanged = false;
+TouchModule touchPower, touchBrightness, touchTemperature;
 bool remoteOn = false;
-
-uint32_t lastHeartbeatMs = 0;
-uint32_t lastRemoteOnMs = 0;
-uint32_t lastClaimMs = 0;
-String lastClaimMac = "";
-
-void blinkLed();
+uint32_t lastRemoteOnMs = 0, lastClaimMs = 0, lastHeartbeatMs = 0;
+String lastClaimMac;
+bool statePublished = false, publishedOn = false, heartbeatReadPending = false;
+uint32_t processedConfirmation = 0;
+uint8_t ledBlinkSteps = 0;
+uint32_t lastLedStep = 0;
 
 bool sendMessage(const char* message) {
-    if (!Wifi_isConnected() || !Mqtt_SendMessage(message)) {
-        return false;
-    }
-    return true;
+  return Wifi_isConnected() && Mqtt_SendMessage(message);
 }
 
-void blinkLed() {
-    bool previous = digitalRead(REMOTE_LED_PIN);
+void updateLed() {
+  if (ledBlinkSteps && static_cast<uint32_t>(millis() - lastLedStep) >= 150) {
+    --ledBlinkSteps;
+    lastLedStep = millis();
+  }
+  digitalWrite(REMOTE_LED_PIN, (ledBlinkSteps % 2) ? !remoteOn : remoteOn);
 
-    for (int i = 0; i < 2; i++) {
-        digitalWrite(REMOTE_LED_PIN, !previous);
-        delay(150);
-        digitalWrite(REMOTE_LED_PIN, previous);
-        delay(150);
-    }
+  // Mantieni acceso il LED tra gli heartbeat, fino alla scadenza dell'ultimo ON.
+  const bool localOnPublished = statePublished && publishedOn &&
+    Wifi_isConnected() && Mqtt_isConnected() &&
+    static_cast<uint32_t>(millis() - lastHeartbeatMs) < REMOTE_TIMEOUT_MS;
+  digitalWrite(LOCAL_LED_PIN, localOnPublished ? HIGH : LOW);
 }
 
 void onRemoteMessage(const char* text) {
-  if (text == nullptr) return;
-
+  if (!text) return;
   if (strncmp(text, "CLAIM:", 6) == 0) {
     Lamp_AddClaim(String(text + 6), millis());
-    return;
-  }
-
-  if (strcmp(text, "ON") == 0) {
-    digitalWrite(REMOTE_LED_PIN, HIGH);
+  } else if (strcmp(text, "ON") == 0) {
     if (!remoteOn) Lamp_ShowChangeOfState();
     remoteOn = true;
     lastRemoteOnMs = millis();
-  }
-  else if (strcmp(text, "OFF") == 0) {
-    digitalWrite(REMOTE_LED_PIN, LOW);
+  } else if (strcmp(text, "OFF") == 0) {
     if (remoteOn) Lamp_ShowChangeOfState();
     remoteOn = false;
-  }
-  else if (strcmp(text, "PULSE") == 0) {
-    if (Lamp_Pulse() != 0)
-      Serial.println("Impulso remoto non eseguito");
+  } else if (strcmp(text, "PULSE") == 0) {
+    Lamp_Pulse(0, false); // Il LED segnala solo errori degli input locali.
   }
 }
 
-void updateClaim(uint32_t now, bool mqttConnected) {
-  if (!mqttConnected) {
-    lastClaimMac = "";
-    return;
-  }
-
+void updateClaim() {
+  if (!Mqtt_isConnected()) { lastClaimMac = ""; return; }
   const String mac = Lamp_GetAssignedMac();
-  if (mac.isEmpty()) {
-    lastClaimMac = "";
+  if (mac.isEmpty()) return;
+  if (mac != lastClaimMac || static_cast<uint32_t>(millis() - lastClaimMs) >= CLAIM_INTERVAL_MS) {
+    const String message = String("CLAIM:") + mac;
+    if (Mqtt_SendMessage(message.c_str())) {
+      lastClaimMac = mac;
+      lastClaimMs = millis();
+    }
+  }
+}
+
+void updateMqttState() {
+  if (!Mqtt_isConnected()) {
+    statePublished = false;
+    heartbeatReadPending = false;
     return;
   }
-
-  if (mac != lastClaimMac || now - lastClaimMs >= CLAIM_INTERVAL_MS) {
-    const String message = String("CLAIM:") + mac;
-    Mqtt_SendMessage(message.c_str());
-    lastClaimMac = mac;
-    lastClaimMs = now;
+  // Un ON nasce solo da una NUOVA lettura riuscita, mai da un ACK o dal desiderato.
+  const uint32_t version = Lamp_ConfirmationVersion();
+  if (version != processedConfirmation && Lamp_CanPublishState()) {
+    const bool on = Lamp_isOn();
+    if (!statePublished || on != publishedOn ||
+        (on && static_cast<uint32_t>(millis() - lastHeartbeatMs) >= HEARTBEAT_MS)) {
+      if (!sendMessage(on ? "ON" : "OFF")) return;
+      publishedOn = on;
+      statePublished = true;
+      lastHeartbeatMs = millis();
+    }
+    processedConfirmation = version;
+    heartbeatReadPending = false;
   }
-}
-
-//invia heartbeat ogni 10s se è ON, altrimenti non invia niente
-void updateHeartbeat(uint32_t now) {
-  if (Lamp_isOn() && now - lastHeartbeatMs >= HEARTBEAT_MS) {
-    lastHeartbeatMs = now;
-    sendMessage("ON");
-  }
-}
-
-//mette remote a off se è passato troppo tempo
-void updateRemoteTimeout(uint32_t now) {
-  if (remoteOn && now - lastRemoteOnMs >= REMOTE_TIMEOUT_MS) {
-    remoteOn = false;
-    digitalWrite(REMOTE_LED_PIN, LOW);
-  }
-}
-
-//Invia il cambio di stato
-void updateLocalState() {
-  currState = Lamp_isOn();
-  hasChanged = (currState != prevState);
-  prevState = currState;
-
-  if (hasChanged){
-    lastHeartbeatMs = millis();
-    sendMessage(currState ? "ON" : "OFF");
+  // Prima dell'heartbeat verifica di nuovo la lampadina con getPilot.
+  if (Lamp_isConnected() && !Lamp_HasPendingChanges() && !heartbeatReadPending &&
+      (!statePublished || (publishedOn &&
+       static_cast<uint32_t>(millis() - lastHeartbeatMs) >= HEARTBEAT_MS))) {
+    if (Lamp_ReadState() == 0) heartbeatReadPending = true;
   }
 }
 
 void setup() {
+  Serial.begin(115200);
+  pinMode(LOCAL_LED_PIN, OUTPUT);
+  digitalWrite(LOCAL_LED_PIN, LOW);
   pinMode(REMOTE_LED_PIN, OUTPUT);
   digitalWrite(REMOTE_LED_PIN, LOW);
-
-  Serial.begin(115200);
-
-  touchPower.Begin(TOUCH_POWER_PIN, GradientType::NONE);
-  touchBrightness.Begin(TOUCH_BRIGHTNESS_PIN, GradientType::BRIGHTNESS);
-  touchTemperature.Begin(TOUCH_TEMPERATURE_PIN, GradientType::TEMPERATURE);
-  Serial.println("Touch pronto");
-
+  touchPower.Begin(32, GradientType::NONE);
+  touchBrightness.Begin(27, GradientType::BRIGHTNESS);
+  touchTemperature.Begin(18, GradientType::TEMPERATURE);
   Wifi_Begin();
   Mqtt_Begin(onRemoteMessage);
-  Lamp_Begin();
+  Lamp_Begin(); // Discovery automatica, rispettando i claim dell'altra lampada.
 }
 
 void loop() {
-
-  // 1. Aggiorna le connessioni
   Wifi_Update();
   Mqtt_Update();
   Lamp_Update(Mqtt_HasBeen(DISCOVERY_WAIT_MS));
-  updateClaim(millis(), Mqtt_isConnected());
+  updateClaim();
 
-  // 2. Gestisci il touch
   const uint32_t now = millis();
-  const bool lampOn = Lamp_isOn();
-  // Leggi tutti gli ingressi prima degli effetti/rete, che possono bloccare.
-  const TouchEvent powerEvent = touchPower.Update(now, lampOn);
-  const TouchEvent brightnessEvent = touchBrightness.Update(now, lampOn);
-  const TouchEvent temperatureEvent = touchTemperature.Update(
-    now,
-    lampOn && !Lamp_IsDimToWarm()
-  );
+  const bool on = Lamp_isConnected() && Lamp_isOn();
+  const TouchEvent power = touchPower.Update(now, on);
+  const TouchEvent brightness = touchBrightness.Update(now, on);
+  const TouchEvent temperature = touchTemperature.Update(now, on && !Lamp_IsDimToWarm());
+  if (power == TouchEvent::SINGLE_TAP) Lamp_Toggle();
+  if (power == TouchEvent::DOUBLE_TAP && on && Lamp_Pulse() == 0) sendMessage("PULSE");
+  if (brightness == TouchEvent::DOUBLE_TAP) Lamp_ToggleDimToWarm();
+  if (brightness == TouchEvent::STEP_UP || brightness == TouchEvent::STEP_DOWN)
+    Lamp_AdjustBrightness(brightness == TouchEvent::STEP_UP ? 1 : -1);
+  if (temperature == TouchEvent::STEP_UP || temperature == TouchEvent::STEP_DOWN)
+    Lamp_AdjustTemperature(temperature == TouchEvent::STEP_UP ? 1 : -1);
 
-  switch (powerEvent) {
-
-    case TouchEvent::SINGLE_TAP:
-      Serial.println("TOCCO SINGOLO – Power");
-      if (Lamp_Toggle() != 0){
-        Serial.println("Cambio di stato della lampadina fallito");
-        blinkLed();
-      }
-      break;
-
-    case TouchEvent::DOUBLE_TAP:
-      Serial.println("DOPPIO TOCCO");
-      if (Lamp_isOn() && sendMessage("PULSE")) {
-        if (Lamp_Pulse() != 0){
-          Serial.println("Impulso locale fallito");
-          blinkLed();
-        }
-      }
-      break;
-
-    default:
-      break; 
+  if (Lamp_TakeInputFailure()) {
+    ledBlinkSteps = 4;
+    lastLedStep = millis();
   }
-
-  switch (brightnessEvent) {
-
-    case TouchEvent::SINGLE_TAP:
-      Serial.println("TOCCO SINGOLO – Brightness");
-      break;
-    
-    case TouchEvent::DOUBLE_TAP:
-      Serial.println("TOCCO DOPPIO – Brightness");
-      if(Lamp_ToggleDimToWarm() != 0){
-        Serial.println("Cambio Dim-to-Warm fallito");
-      } else{
-        Serial.printf(
-          "Dim-to-Warm: %s\n",
-          Lamp_IsDimToWarm() ? "ON" : "OFF"
-        );
-      }
-      break;
-
-    case TouchEvent::STEP_UP:
-    case TouchEvent::STEP_DOWN:
-      Serial.println("TOCCO PROLUNGATO – Brightness");
-      if (Lamp_AdjustBrightness(brightnessEvent == TouchEvent::STEP_UP ? 1 : -1) != 0)
-        Serial.println("Regolazione della luminosita fallita");
-      break;    
-
-    default:
-      break;  // Una pressione lunga su on/off non cambia la lampada.
-  }
-
-  switch (temperatureEvent) {
-
-    case TouchEvent::SINGLE_TAP:
-      Serial.println("TOCCO SINGOLO – Temperature");
-      break;
-
-    case TouchEvent::STEP_UP:
-    case TouchEvent::STEP_DOWN:
-      Serial.println("TOCCO PROLUNGATO – Temperature");
-      if (!Lamp_IsDimToWarm()) {
-        if (Lamp_AdjustTemperature(temperatureEvent == TouchEvent::STEP_UP ? 1 : -1) != 0){
-          Serial.println("Regolazione della temperatura fallita");
-          blinkLed();
-        }
-      }
-      break;
-      
-    default:
-      break;  // Una pressione lunga su on/off non cambia la lampada.
-  }
-  // 3. Comunica lo stato aggiornato
-  updateLocalState();
-  updateHeartbeat(millis());
-  updateRemoteTimeout(millis());
-
+  
+  if (remoteOn && static_cast<uint32_t>(millis() - lastRemoteOnMs) >= REMOTE_TIMEOUT_MS)
+    remoteOn = false;
+  updateMqttState();
+  updateLed();
   delay(1);
 }
